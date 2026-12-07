@@ -1,0 +1,46 @@
+# Builds the AGI-S Windows installer and publishes it as the latest release.
+#
+# Runs on every push to main (PUBLISH-DESKTOP.bat pushes here) and on demand.
+# Each run gets a higher version (0.1.<run number>) so installed apps see it
+# and update themselves; electron-builder uploads the installer together with
+# latest.yml, which is what the in-app updater reads. The website's Download
+# button reads the same latest release.
+
+name: Build Windows app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Version
+        shell: bash
+        run: npm version "0.1.${GITHUB_RUN_NUMBER}" --no-git-tag-version --allow-same-version
+
+      - name: Install
+        run: npm install --no-audit --no-fund
+
+      - name: Build
+        run: npm run build
+
+      - name: Package and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --win nsis --x64 --publish always
