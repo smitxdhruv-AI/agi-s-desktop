@@ -1,0 +1,50 @@
+# Builds the AGI-S Windows installer and publishes it as the latest release.
+#
+# Runs on every push to main (PUBLISH-DESKTOP.bat pushes here) and on demand.
+# The website's Download button reads the latest release through GitHub's
+# public API, so a green run is all it takes for the new build to go live.
+
+name: Build Windows app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install
+        run: npm install --no-audit --no-fund
+
+      - name: Build
+        run: npm run build
+
+      - name: Package installer
+        run: npx electron-builder --win nsis --x64 --publish never
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v${VERSION}-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" release/AGI-S-Setup.exe \
+            --title "AGI-S ${VERSION} (build ${GITHUB_RUN_NUMBER})" \
+            --notes "Windows installer for AGI-S. Built from commit ${GITHUB_SHA::7}." \
+            --latest
