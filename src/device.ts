@@ -1,0 +1,605 @@
+import { spawn } from 'node:child_process'
+import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import { app, desktopCapturer, screen, shell } from 'electron'
+import { runBrowserCall } from './browser'
+
+/**
+ * The device host: runs the agent's device_* calls on this computer.
+ *
+ * Rules enforced here, on the user's machine, whatever the server asks:
+ *  - Files and shell commands only inside folders the user granted — or
+ *    anywhere, once the user turns on Full PC access (a native dialog in the
+ *    main process confirms it; a web page cannot switch it on by itself).
+ *  - Paths are resolved to their real location first, so a link inside a
+ *    granted folder cannot reach outside it.
+ *  - Typing is refused when the focused field is a password field.
+ *  - Every action is announced to the window (the "AGI-S is working" bar) and
+ *    Ctrl+Alt+Esc stops the task at once.
+ *
+ * Approval of each action happens in the app before a call reaches here; this
+ * layer is the second lock, not the first.
+ */
+
+export type Reply = { ok: boolean; output: string; image?: string }
+
+const GRANTS_FILE = () => path.join(app.getPath('userData'), 'granted-folders.json')
+const isWin = process.platform === 'win32'
+const norm = (p: string) => (isWin ? p.toLowerCase() : p)
+
+export async function loadGrants(): Promise<string[]> {
+  try {
+    const list = JSON.parse(await readFile(GRANTS_FILE(), 'utf8'))
+    return Array.isArray(list) ? list.filter((x) => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+export async function addGrant(folder: string): Promise<string[]> {
+  const real = await realpath(folder)
+  const list = await loadGrants()
+  if (!list.some((g) => norm(g) === norm(real))) list.push(real)
+  await mkdir(path.dirname(GRANTS_FILE()), { recursive: true })
+  await writeFile(GRANTS_FILE(), JSON.stringify(list, null, 2))
+  return list
+}
+
+export async function removeGrant(folder: string): Promise<string[]> {
+  const list = (await loadGrants()).filter((g) => norm(g) !== norm(folder))
+  await writeFile(GRANTS_FILE(), JSON.stringify(list, null, 2))
+  return list
+}
+
+/* ── Full PC access ──────────────────────────────────────────────────────── */
+
+const SETTINGS_FILE = () => path.join(app.getPath('userData'), 'settings.json')
+let fullAccess: boolean | null = null
+
+export async function getFullAccess(): Promise<boolean> {
+  if (fullAccess === null) {
+    try {
+      fullAccess = JSON.parse(await readFile(SETTINGS_FILE(), 'utf8'))?.fullAccess === true
+    } catch {
+      fullAccess = false
+    }
+  }
+  return fullAccess
+}
+
+/** Only the main process calls this, after the user confirmed in a native dialog. */
+export async function setFullAccess(on: boolean): Promise<boolean> {
+  fullAccess = on
+  await mkdir(path.dirname(SETTINGS_FILE()), { recursive: true })
+  await writeFile(SETTINGS_FILE(), JSON.stringify({ fullAccess: on }, null, 2))
+  return on
+}
+
+class Denied extends Error {}
+
+/** Real path inside a granted folder, or throws. Missing files are checked by their nearest existing parent. */
+async function guard(p: unknown, mustExist = true): Promise<string> {
+  const full = await getFullAccess()
+  // With full access, a command with no folder runs from the user's home folder.
+  if (full && (typeof p !== 'string' || !p.trim())) return app.getPath('home')
+  if (typeof p !== 'string' || !p.trim()) throw new Denied('a path is required')
+  const target = path.resolve(p)
+  const grants = await loadGrants()
+  if (!full && !grants.length) throw new Denied('No folders are granted yet. Ask the user to add one in AGI-S (File → Add folder).')
+  let probe = target
+  let real: string | null = null
+  for (;;) {
+    real = await realpath(probe).catch(() => null)
+    if (real) break
+    if (mustExist && probe === target) throw new Denied(`no such file or folder: ${target}`)
+    const up = path.dirname(probe)
+    if (up === probe) break
+    probe = up
+  }
+  if (!real) throw new Denied('path does not exist')
+  const resolved = probe === target ? real : path.join(real, path.relative(probe, target))
+  if (full) return resolved
+  const inside = grants.some((g) => norm(resolved) === norm(g) || norm(resolved).startsWith(norm(g) + path.sep))
+  if (!inside) throw new Denied(`${target} is outside the folders granted to AGI-S: ${grants.join(', ')}. The user can add it, or turn on Full PC access.`)
+  return resolved
+}
+
+const cap = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}\n…[${s.length - n} characters cut]` : s)
+
+/* ── Files and shell ─────────────────────────────────────────────────────── */
+
+async function listDir(args: Record<string, unknown>): Promise<Reply> {
+  if (!args.path) {
+    if (await getFullAccess()) {
+      const home = app.getPath('home')
+      const drives = isWin ? (await powershell('(Get-PSDrive -PSProvider FileSystem).Root -join "`n"').catch(() => '')).trim() : '/'
+      return { ok: true, output: `Full PC access is on: any folder can be used.\nHome: ${home}\nDesktop: ${app.getPath('desktop')}\nDocuments: ${app.getPath('documents')}\nDownloads: ${app.getPath('downloads')}\nDrives:\n${drives}` }
+    }
+    const grants = await loadGrants()
+    return { ok: true, output: grants.length ? `Granted folders:\n${grants.join('\n')}` : 'No folders granted yet.' }
+  }
+  const dir = await guard(args.path)
+  const names = (await readdir(dir)).slice(0, 500)
+  const lines = await Promise.all(
+    names.map(async (n) => {
+      const st = await stat(path.join(dir, n)).catch(() => null)
+      return st ? `${st.isDirectory() ? 'dir ' : 'file'}  ${n}${st.isFile() ? `  ${st.size} B` : ''}` : `?     ${n}`
+    }),
+  )
+  return { ok: true, output: `${dir}\n${lines.join('\n') || '(empty)'}` }
+}
+
+async function readText(args: Record<string, unknown>): Promise<Reply> {
+  const file = await guard(args.path)
+  const st = await stat(file)
+  if (st.size > 5 * 1024 * 1024) return { ok: false, output: 'File is larger than 5 MB; read it with a shell command instead.' }
+  const lines = (await readFile(file, 'utf8')).split(/\r?\n/)
+  const a = Math.max(1, Number(args.start_line ?? 1))
+  const b = Math.min(lines.length, Number(args.end_line ?? lines.length))
+  return { ok: true, output: cap(`${file} (lines ${a}-${b} of ${lines.length})\n` + lines.slice(a - 1, b).map((l, i) => `${String(a + i).padStart(5)}  ${l}`).join('\n'), 60_000) }
+}
+
+/* ── Checkpoints: every file AGI-S changes can be put back ───────────────── */
+
+type Checkpoint = { path: string; backup: string | null; at: number }
+const CHECKPOINT_DIR = () => path.join(app.getPath('userData'), 'checkpoints')
+const CHECKPOINT_LOG = () => path.join(CHECKPOINT_DIR(), 'log.json')
+
+async function readLog(): Promise<Checkpoint[]> {
+  try {
+    return JSON.parse(await readFile(CHECKPOINT_LOG(), 'utf8')) as Checkpoint[]
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Saves what a file looked like before AGI-S touches it (or notes that it did
+ * not exist), so the change can be undone from the session panel or by the
+ * agent. Large files (>25 MB) are not copied; the last 400 checkpoints are kept.
+ */
+async function checkpoint(file: string): Promise<void> {
+  await mkdir(CHECKPOINT_DIR(), { recursive: true })
+  const st = await stat(file).catch(() => null)
+  let backup: string | null = null
+  if (st?.isFile()) {
+    if (st.size > 25 * 1024 * 1024) return
+    backup = path.join(CHECKPOINT_DIR(), `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${path.basename(file)}`)
+    await writeFile(backup, await readFile(file))
+  }
+  const log = [...(await readLog()), { path: file, backup, at: Date.now() }]
+  const keep = log.slice(-400)
+  for (const old of log.slice(0, -400)) if (old.backup) await rm(old.backup, { force: true }).catch(() => {})
+  await writeFile(CHECKPOINT_LOG(), JSON.stringify(keep))
+}
+
+/** Puts a file back the way it was before AGI-S's most recent change (a file AGI-S created goes to the Recycle Bin). */
+async function restoreFile(args: Record<string, unknown>): Promise<Reply> {
+  const file = await guard(args.path, false)
+  const log = await readLog()
+  const norm = (p: string) => (isWin ? p.toLowerCase() : p)
+  const i = log.map((c) => norm(c.path)).lastIndexOf(norm(file))
+  if (i < 0) return { ok: false, output: `No checkpoint for ${file}: AGI-S has not changed it (or the checkpoint is older than the last 400).` }
+  const cp = log[i]
+  if (cp.backup) await writeFile(file, await readFile(cp.backup))
+  else await shell.trashItem(file).catch(() => {})
+  log.splice(i, 1)
+  await writeFile(CHECKPOINT_LOG(), JSON.stringify(log))
+  return { ok: true, output: cp.backup ? `Restored ${file} to how it was at ${new Date(cp.at).toLocaleString()}.` : `${file} was created by AGI-S; moved it to the Recycle Bin.` }
+}
+
+async function writeText(args: Record<string, unknown>): Promise<Reply> {
+  const file = await guard(args.path, false)
+  await checkpoint(file)
+  await mkdir(path.dirname(file), { recursive: true })
+  await writeFile(file, String(args.content ?? ''), 'utf8')
+  return { ok: true, output: `Wrote ${file}` }
+}
+
+/* ── Coding tools: exact edits, search and globbing, like Claude Code ───── */
+
+/** Replaces one exact piece of text. Refuses ambiguous or missing matches, so an edit never lands in the wrong place. */
+async function editText(args: Record<string, unknown>): Promise<Reply> {
+  const file = await guard(args.path)
+  const oldText = String(args.old_text ?? '')
+  const newText = String(args.new_text ?? '')
+  if (!oldText) return { ok: false, output: 'old_text is required (copy it exactly from device_read_file, without the line numbers).' }
+  const raw = await readFile(file, 'utf8')
+  // Files on Windows are often CRLF while the model writes LF: match either way, keep the file's style.
+  const crlf = raw.includes('\r\n')
+  const body = crlf ? raw.replace(/\r\n/g, '\n') : raw
+  const want = oldText.replace(/\r\n/g, '\n')
+  const count = body.split(want).length - 1
+  if (count === 0) return { ok: false, output: `old_text was not found in ${file}. Read the file again and copy the text exactly, including indentation.` }
+  if (count > 1 && args.replace_all !== true) return { ok: false, output: `old_text appears ${count} times in ${file}. Include more surrounding lines so it is unique, or set replace_all.` }
+  await checkpoint(file)
+  const next = args.replace_all === true ? body.split(want).join(newText.replace(/\r\n/g, '\n')) : body.replace(want, () => newText.replace(/\r\n/g, '\n'))
+  await writeFile(file, crlf ? next.replace(/\n/g, '\r\n') : next, 'utf8')
+  const line = body.slice(0, body.indexOf(want)).split('\n').length
+  return { ok: true, output: `Edited ${file} (${args.replace_all === true ? `${count} places` : `at line ${line}`}).` }
+}
+
+const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'out', 'target', '__pycache__', '.venv', 'venv', '.cache', 'Library', 'Temp', 'obj', 'bin'])
+
+async function* walk(root: string, depth = 0): AsyncGenerator<string> {
+  if (depth > 12) return
+  let entries
+  try {
+    entries = await readdir(root, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const e of entries) {
+    const full = path.join(root, e.name)
+    if (e.isDirectory()) {
+      if (!SKIP_DIRS.has(e.name) && !e.name.startsWith('.')) yield* walk(full, depth + 1)
+    } else if (e.isFile()) yield full
+  }
+}
+
+/** Glob with ** and * (and ? and {a,b}), relative to the folder. */
+function globToRegex(glob: string): RegExp {
+  let re = ''
+  for (let i = 0; i < glob.length; i += 1) {
+    const c = glob[i]
+    if (c === '*') {
+      if (glob[i + 1] === '*') {
+        re += '.*'
+        i += 1
+        if (glob[i + 1] === '/') i += 1
+      } else re += '[^/]*'
+    } else if (c === '?') re += '[^/]'
+    else if (c === '{') re += '('
+    else if (c === '}') re += ')'
+    else if (c === ',') re += '|'
+    else re += c.replace(/[.+^$()|[\]\\]/g, '\\$&')
+  }
+  return new RegExp(`^${re}$`, 'i')
+}
+
+async function globFiles(args: Record<string, unknown>): Promise<Reply> {
+  const root = await guard(args.folder)
+  const pattern = String(args.pattern ?? '**/*')
+  const re = globToRegex(pattern)
+  const out: string[] = []
+  for await (const f of walk(root)) {
+    const rel = path.relative(root, f).split(path.sep).join('/')
+    if (re.test(rel)) out.push(rel)
+    if (out.length >= 500) break
+  }
+  return { ok: true, output: out.length ? `${out.length}${out.length >= 500 ? '+' : ''} files in ${root} matching ${pattern}:\n${out.join('\n')}` : `No files in ${root} match ${pattern}.` }
+}
+
+async function searchFiles(args: Record<string, unknown>): Promise<Reply> {
+  const root = await guard(args.folder)
+  let re: RegExp
+  try {
+    re = new RegExp(String(args.pattern ?? ''), args.case_sensitive === true ? '' : 'i')
+  } catch (e) {
+    return { ok: false, output: `Bad regular expression: ${(e as Error).message}` }
+  }
+  const only = typeof args.glob === 'string' && args.glob ? globToRegex(args.glob) : null
+  const hits: string[] = []
+  let files = 0
+  for await (const f of walk(root)) {
+    const rel = path.relative(root, f).split(path.sep).join('/')
+    if (only && !only.test(rel) && !only.test(path.basename(f))) continue
+    const st = await stat(f).catch(() => null)
+    if (!st || st.size > 2 * 1024 * 1024) continue
+    const text = await readFile(f, 'utf8').catch(() => '')
+    if (!text || text.includes('\u0000')) continue
+    files += 1
+    const lines = text.split(/\r?\n/)
+    for (let i = 0; i < lines.length; i += 1) {
+      if (re.test(lines[i])) {
+        hits.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 220)}`)
+        if (hits.length >= 300) break
+      }
+    }
+    if (hits.length >= 300) break
+  }
+  return { ok: true, output: hits.length ? `${hits.length}${hits.length >= 300 ? '+' : ''} matches (${files} files searched):\n${hits.join('\n')}` : `No matches for /${String(args.pattern)}/ in ${files} files under ${root}.` }
+}
+
+function runShell(args: Record<string, unknown>, cwd: string): Promise<Reply> {
+  const timeout = Math.min(Number(args.timeout_seconds ?? 60), 600) * 1000
+  const command = String(args.command ?? '')
+  const [cmd, argv] = isWin
+    ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', command]]
+    : [process.env.SHELL || '/bin/bash', ['-lc', command]]
+  return new Promise((resolve) => {
+    const proc = spawn(cmd, argv, { cwd, windowsHide: true })
+    let out = ''
+    let err = ''
+    proc.stdout.on('data', (d: Buffer) => (out = cap(out + d.toString(), 60_000)))
+    proc.stderr.on('data', (d: Buffer) => (err = cap(err + d.toString(), 30_000)))
+    const timer = setTimeout(() => proc.kill(), timeout)
+    proc.on('close', (code) => {
+      clearTimeout(timer)
+      resolve({ ok: code === 0, output: `exit code ${code}\nstdout:\n${out || '(empty)'}${err ? `\nstderr:\n${err}` : ''}` })
+    })
+    proc.on('error', (e) => {
+      clearTimeout(timer)
+      resolve({ ok: false, output: `could not start shell: ${e.message}` })
+    })
+  })
+}
+
+/* ── Long-running processes ──────────────────────────────────────────────── */
+
+/**
+ * Installs, downloads, builds and renders run for minutes or hours. They are
+ * started in the background, their output kept in a rolling buffer, and the
+ * agent waits on them with one call (up to 10 minutes per wait) instead of
+ * polling — a wait costs no model calls while it blocks.
+ */
+type Job = { id: string; name: string; command: string; started: number; out: string[]; exit: number | null; proc: ReturnType<typeof spawn> }
+const jobs = new Map<string, Job>()
+let jobSeq = 0
+const MAX_LINES = 4_000
+
+function startJob(args: Record<string, unknown>, cwd: string): Reply {
+  const command = String(args.command ?? '')
+  if (!command.trim()) return { ok: false, output: 'command is empty' }
+  const id = `p${++jobSeq}`
+  const [cmd, argv] = isWin
+    ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', command]]
+    : [process.env.SHELL || '/bin/bash', ['-lc', command]]
+  const proc = spawn(cmd, argv, { cwd, windowsHide: true })
+  const job: Job = { id, name: String(args.name ?? command.slice(0, 60)), command, started: Date.now(), out: [], exit: null, proc }
+  const push = (d: Buffer) => {
+    for (const line of d.toString().split(/\r?\n|\r/)) if (line.trim()) job.out.push(line)
+    if (job.out.length > MAX_LINES) job.out.splice(0, job.out.length - MAX_LINES)
+  }
+  proc.stdout?.on('data', push)
+  proc.stderr?.on('data', push)
+  proc.on('close', (code) => (job.exit = code ?? -1))
+  proc.on('error', (e) => (job.out.push(`failed to start: ${e.message}`), (job.exit = -1)))
+  jobs.set(id, job)
+  return { ok: true, output: `Started background process ${id} (${job.name}). Use device_process_wait to wait for it or for a line of output.` }
+}
+
+const jobSummary = (j: Job, tail: number) => {
+  const secs = Math.round((Date.now() - j.started) / 1000)
+  const state = j.exit === null ? `running for ${secs}s` : `finished with exit code ${j.exit} after ${secs}s`
+  return `${j.id} (${j.name}): ${state}\nlast ${Math.min(tail, j.out.length)} lines:\n${j.out.slice(-tail).join('\n') || '(no output yet)'}`
+}
+
+async function waitJob(args: Record<string, unknown>): Promise<Reply> {
+  const j = jobs.get(String(args.id ?? ''))
+  if (!j) return { ok: false, output: `No process ${args.id}. Running: ${[...jobs.keys()].join(', ') || 'none'}` }
+  const timeout = Math.min(Number(args.timeout_seconds ?? 120), 600) * 1000
+  const until = typeof args.until_text === 'string' && args.until_text ? args.until_text.toLowerCase() : null
+  const seen = j.out.length
+  const t0 = Date.now()
+  while (j.exit === null && Date.now() - t0 < timeout) {
+    if (until && j.out.slice(seen).some((l) => l.toLowerCase().includes(until))) break
+    await new Promise((r) => setTimeout(r, 1000))
+  }
+  return { ok: j.exit === null || j.exit === 0, output: jobSummary(j, Number(args.tail_lines ?? 40)) }
+}
+
+function stopJob(args: Record<string, unknown>): Reply {
+  const j = jobs.get(String(args.id ?? ''))
+  if (!j) return { ok: false, output: `No process ${args.id}.` }
+  if (j.exit === null) {
+    if (isWin && j.proc.pid) spawn('taskkill', ['/PID', String(j.proc.pid), '/T', '/F'], { windowsHide: true })
+    else j.proc.kill()
+  }
+  return { ok: true, output: `Stopped ${j.id}.` }
+}
+
+/** Every background process ends when the app quits. */
+export function stopAllJobs() {
+  for (const j of jobs.values()) if (j.exit === null) stopJob({ id: j.id })
+}
+
+/* ── Screen, accessibility, input ────────────────────────────────────────── */
+
+/**
+ * The focused window's UI elements via Windows UI Automation: name, type and
+ * centre in screen coordinates. This gives the agent exact click targets,
+ * which a text model cannot get from pixels.
+ */
+const UIA_SCRIPT = `
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::FocusedElement
+$w = $root
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+while ($w -and $walker.GetParent($w) -and $walker.GetParent($w) -ne [System.Windows.Automation.AutomationElement]::RootElement) { $w = $walker.GetParent($w) }
+"WINDOW: " + $w.Current.Name
+"FOCUSED: " + $root.Current.Name + " [" + $root.Current.ControlType.ProgrammaticName.Replace('ControlType.','') + "]" + $(if ($root.Current.IsPassword) {" PASSWORD"} else {""})
+$cond = [System.Windows.Automation.Condition]::TrueCondition
+$n = 0
+foreach ($e in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
+  $c = $e.Current
+  if ($c.IsOffscreen -or -not $c.IsEnabled) { continue }
+  $t = $c.ControlType.ProgrammaticName.Replace('ControlType.','')
+  if (@('Button','Edit','MenuItem','TabItem','Hyperlink','CheckBox','RadioButton','ComboBox','ListItem','TreeItem','Document','Text') -notcontains $t) { continue }
+  if ($t -eq 'Text' -and -not $c.Name) { continue }
+  $r = $c.BoundingRectangle
+  if ($r.Width -le 0) { continue }
+  "{0} | {1} | {2},{3}" -f $t, ($c.Name -replace '\\s+',' ').Substring(0, [Math]::Min(80, $c.Name.Length)), [int]($r.X + $r.Width/2), [int]($r.Y + $r.Height/2)
+  $n++; if ($n -ge 150) { break }
+}
+`
+
+function powershell(script: string, timeoutMs = 20_000): Promise<string> {
+  return new Promise((resolve) => {
+    const p = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '-'], { windowsHide: true })
+    let out = ''
+    p.stdout.on('data', (d: Buffer) => (out += d.toString()))
+    const t = setTimeout(() => p.kill(), timeoutMs)
+    p.on('close', () => (clearTimeout(t), resolve(out.trim())))
+    p.on('error', () => (clearTimeout(t), resolve('')))
+    p.stdin.end(script)
+  })
+}
+
+/** Screen coordinates for the agent are physical pixels of the primary display; screenshots are scaled to match. */
+async function screenState(): Promise<Reply> {
+  const display = screen.getPrimaryDisplay()
+  const phys = { width: Math.round(display.size.width * display.scaleFactor), height: Math.round(display.size.height * display.scaleFactor) }
+  const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: phys })
+  const shot = sources.find((s) => s.display_id === String(display.id)) ?? sources[0]
+  let image: string | undefined
+  let shotNote = 'screenshot unavailable'
+  if (shot && !shot.thumbnail.isEmpty()) {
+    // Downscale large screens for the vision model; report the factor so coordinates stay physical.
+    const maxW = 1600
+    const k = phys.width > maxW ? maxW / phys.width : 1
+    const img = k < 1 ? shot.thumbnail.resize({ width: Math.round(phys.width * k) }) : shot.thumbnail
+    image = img.toPNG().toString('base64')
+    shotNote = k < 1 ? `screenshot is scaled by ${k.toFixed(3)}: divide screenshot coordinates by ${k.toFixed(3)} to get screen coordinates` : 'screenshot pixels equal screen coordinates'
+  }
+  const tree = isWin ? await powershell(UIA_SCRIPT) : '(accessibility list is available on Windows only)'
+  return {
+    ok: true,
+    image,
+    output: `Screen ${phys.width}x${phys.height} (coordinates are screen pixels; ${shotNote}).\nUI ELEMENTS (type | name | centre x,y):\n${tree || '(none readable)'}`,
+  }
+}
+
+type Nut = typeof import('@nut-tree-fork/nut-js')
+let nut: Nut | null = null
+const input = async (): Promise<Nut> => (nut ??= await import('@nut-tree-fork/nut-js'))
+
+async function click(args: Record<string, unknown>): Promise<Reply> {
+  const { mouse, Button, Point } = await input()
+  const x = Math.round(Number(args.x))
+  const y = Math.round(Number(args.y))
+  const bounds = screen.getPrimaryDisplay()
+  const maxX = bounds.size.width * bounds.scaleFactor
+  const maxY = bounds.size.height * bounds.scaleFactor
+  if (!(x >= 0 && y >= 0 && x < maxX && y < maxY)) return { ok: false, output: `(${x}, ${y}) is off the primary screen (${maxX}x${maxY}).` }
+  await mouse.setPosition(new Point(x, y))
+  const btn = args.button === 'right' ? Button.RIGHT : Button.LEFT
+  if (args.double) await mouse.doubleClick(btn)
+  else await mouse.click(btn)
+  return { ok: true, output: `${args.double ? 'Double-clicked' : 'Clicked'} ${args.button === 'right' ? 'right' : 'left'} at (${x}, ${y}). Call device_screen to see the result.` }
+}
+
+async function focusedIsPassword(): Promise<boolean> {
+  if (!isWin) return false
+  const out = await powershell(
+    'Add-Type -AssemblyName UIAutomationClient; [System.Windows.Automation.AutomationElement]::FocusedElement.Current.IsPassword',
+    8_000,
+  )
+  return /true/i.test(out)
+}
+
+async function typeText(args: Record<string, unknown>): Promise<Reply> {
+  if (await focusedIsPassword()) return { ok: false, output: 'The focused field is a password field. AGI-S never types passwords; ask the user to enter it.' }
+  const { keyboard } = await input()
+  keyboard.config.autoDelayMs = 4
+  await keyboard.type(String(args.text ?? ''))
+  return { ok: true, output: `Typed ${String(args.text ?? '').length} characters.` }
+}
+
+const KEY_ALIASES: Record<string, string> = {
+  ctrl: 'LeftControl', control: 'LeftControl', alt: 'LeftAlt', shift: 'LeftShift', win: 'LeftSuper', cmd: 'LeftCmd', super: 'LeftSuper',
+  enter: 'Enter', return: 'Enter', esc: 'Escape', escape: 'Escape', tab: 'Tab', space: 'Space', backspace: 'Backspace', delete: 'Delete',
+  up: 'Up', down: 'Down', left: 'Left', right: 'Right', home: 'Home', end: 'End', pageup: 'PageUp', pagedown: 'PageDown',
+}
+
+async function pressKeys(args: Record<string, unknown>): Promise<Reply> {
+  const { keyboard, Key } = await input()
+  const names = String(args.keys ?? '').split('+').map((k) => k.trim()).filter(Boolean)
+  const keys = names.map((n) => {
+    const lower = n.toLowerCase()
+    const name = KEY_ALIASES[lower] ?? (lower.length === 1 ? lower.toUpperCase() : /^f\d{1,2}$/.test(lower) ? lower.toUpperCase() : n)
+    const key = (Key as unknown as Record<string, number>)[name]
+    if (key === undefined) throw new Denied(`unknown key "${n}"`)
+    return key
+  })
+  if (!keys.length) return { ok: false, output: 'No keys given.' }
+  await keyboard.pressKey(...keys)
+  await keyboard.releaseKey(...keys.reverse())
+  return { ok: true, output: `Pressed ${names.join('+')}.` }
+}
+
+async function openTarget(args: Record<string, unknown>): Promise<Reply> {
+  const target = String(args.target ?? '').trim()
+  if (/^https:\/\//i.test(target)) {
+    await shell.openExternal(target)
+    return { ok: true, output: `Opened ${target} in the default browser.` }
+  }
+  if (path.isAbsolute(target)) {
+    const file = await guard(target)
+    const err = await shell.openPath(file)
+    return err ? { ok: false, output: err } : { ok: true, output: `Opened ${file}.` }
+  }
+  // An application by name. Strictly validated: it is passed to the OS launcher.
+  if (!/^[\w .+-]{1,64}$/.test(target)) return { ok: false, output: 'App names may contain letters, numbers, spaces, dot, plus and dash only.' }
+  if (isWin) {
+    const out = await powershell(`try { Start-Process -FilePath '${target.replace(/'/g, "''")}' -ErrorAction Stop; 'ok' } catch { $_.Exception.Message }`)
+    return { ok: out.trim() === 'ok', output: out.trim() === 'ok' ? `Started ${target}.` : `Could not start ${target}: ${out}` }
+  }
+  const proc = spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', process.platform === 'darwin' ? ['-a', target] : [target], { detached: true, stdio: 'ignore' })
+  proc.unref()
+  return { ok: true, output: `Asked the system to open ${target}.` }
+}
+
+/* ── Dispatch ────────────────────────────────────────────────────────────── */
+
+export async function runDeviceCall(name: string, args: Record<string, unknown>): Promise<Reply> {
+  try {
+    if (name.startsWith('browser_')) {
+      // Downloads land on disk, so they follow the same folder rules as files.
+      const a = name === 'browser_download' ? { ...args, folder: await guard(typeof args.folder === 'string' && args.folder.trim() ? args.folder : app.getPath('downloads'), false) } : args
+      return await runBrowserCall(name, a)
+    }
+    switch (name) {
+      case 'device_list_dir':
+        return await listDir(args)
+      case 'device_read_file':
+        return await readText(args)
+      case 'device_write_file':
+        return await writeText(args)
+      case 'device_edit_file':
+        return await editText(args)
+      case 'device_restore_file':
+        return await restoreFile(args)
+      case 'device_glob':
+        return await globFiles(args)
+      case 'device_search':
+        return await searchFiles(args)
+      case 'device_write_binary': {
+        // A file AGI-S built on the server (a document, a deck), saved into a folder here.
+        const folder = await guard(args.folder, false)
+        const name = path.basename(String(args.name ?? 'file')).replace(/[<>:"|?*\x00-\x1f]/g, '_')
+        const data = Buffer.from(String(args.base64 ?? ''), 'base64')
+        if (!data.length) return { ok: false, output: 'No file data.' }
+        await mkdir(folder, { recursive: true })
+        const file = path.join(folder, name)
+        await checkpoint(file)
+        await writeFile(file, data)
+        return { ok: true, output: `Saved ${file}` }
+      }
+      case 'device_shell':
+        return await runShell(args, await guard(args.cwd))
+      case 'device_process_start':
+        return startJob(args, await guard(args.cwd))
+      case 'device_process_wait':
+        return await waitJob(args)
+      case 'device_process_list':
+        return { ok: true, output: [...jobs.values()].map((j) => jobSummary(j, 3)).join('\n\n') || 'No background processes.' }
+      case 'device_process_stop':
+        return stopJob(args)
+      case 'device_screen':
+        return await screenState()
+      case 'device_click':
+        return await click(args)
+      case 'device_type':
+        return await typeText(args)
+      case 'device_key':
+        return await pressKeys(args)
+      case 'device_open':
+        return await openTarget(args)
+      default:
+        return { ok: false, output: `This desktop app does not support ${name}.` }
+    }
+  } catch (e) {
+    return { ok: false, output: e instanceof Denied ? `Refused: ${e.message}` : `Failed: ${(e as Error).message}` }
+  }
+}
