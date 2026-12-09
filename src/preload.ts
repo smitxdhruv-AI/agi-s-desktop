@@ -1,0 +1,37 @@
+import { contextBridge, ipcRenderer } from 'electron'
+
+/**
+ * The only door between the AGI-S page and this computer.
+ *
+ * The page gets four functions, never Node or ipcRenderer itself. The main
+ * process also checks which page is calling before it runs anything.
+ */
+contextBridge.exposeInMainWorld('agisDesktop', {
+  version: '0.2.0',
+  platform: process.platform,
+  run: (name: string, args: Record<string, unknown>) => ipcRenderer.invoke('device:run', name, args),
+  folders: () => ipcRenderer.invoke('device:folders'),
+  grantFolder: () => ipcRenderer.invoke('device:grant'),
+  revokeFolder: (folder: string) => ipcRenderer.invoke('device:revoke', folder),
+  /** Whether the agent may use the whole PC. Turning it on shows a native confirmation. */
+  fullAccess: () => ipcRenderer.invoke('device:access'),
+  setFullAccess: (on: boolean) => ipcRenderer.invoke('device:setFullAccess', on),
+  onAccess: (cb: (on: boolean) => void) => {
+    const handler = (_e: unknown, on: boolean) => cb(on)
+    ipcRenderer.on('device:access', handler)
+    return () => ipcRenderer.removeListener('device:access', handler)
+  },
+  /** Google/Facebook sign-in through the real browser; resolves with the session. */
+  signInExternal: (provider: 'google.com' | 'facebook.com') => ipcRenderer.invoke('auth:external', provider),
+  cancelSignIn: () => ipcRenderer.invoke('auth:cancel'),
+  onStop: (cb: () => void) => {
+    const handler = () => cb()
+    ipcRenderer.on('agent:stop', handler)
+    return () => ipcRenderer.removeListener('agent:stop', handler)
+  },
+})
+
+// Lets the app's CSS use the window's glass material instead of an opaque background.
+window.addEventListener('DOMContentLoaded', () => {
+  document.documentElement.classList.add('agis-desktop')
+})
