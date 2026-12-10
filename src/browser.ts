@@ -1,0 +1,413 @@
+import { existsSync } from 'node:fs'
+import { mkdir, rename, stat } from 'node:fs/promises'
+import path from 'node:path'
+import { app } from 'electron'
+import puppeteer, { type Browser, type ElementHandle, type KeyInput, type Page } from 'puppeteer-core'
+
+/**
+ * The AGI-S browser: a real Chrome or Edge window the agent drives with
+ * Puppeteer (the Chrome DevTools Protocol), the same way Claude in Chrome and
+ * Playwright-based agents work.
+ *
+ *  - It uses the browser already on the PC (Edge ships with every Windows 10/11),
+ *    so nothing large is downloaded.
+ *  - It has its own profile in AGI-S's data folder: the user signs in to a site
+ *    once and the agent stays signed in for later tasks, without ever seeing or
+ *    touching the user's everyday browser profile.
+ *  - It is visible, so the user can watch, take over, or sign in themselves.
+ *  - Pages are read as text plus numbered interactive elements (a snapshot),
+ *    which is far more reliable for a language model than guessing pixels.
+ *  - Password, card and one-time-code fields are refused: the user types those.
+ */
+
+export type Reply = { ok: boolean; output: string; image?: string }
+
+let browser: Browser | null = null
+let current: Page | null = null
+
+const isWin = process.platform === 'win32'
+
+function findBrowser(): string | null {
+  const env = (k: string) => process.env[k] ?? ''
+  const candidates = isWin
+    ? [
+        path.join(env('PROGRAMFILES'), 'Google/Chrome/Application/chrome.exe'),
+        path.join(env('PROGRAMFILES(X86)'), 'Google/Chrome/Application/chrome.exe'),
+        path.join(env('LOCALAPPDATA'), 'Google/Chrome/Application/chrome.exe'),
+        path.join(env('PROGRAMFILES(X86)'), 'Microsoft/Edge/Application/msedge.exe'),
+        path.join(env('PROGRAMFILES'), 'Microsoft/Edge/Application/msedge.exe'),
+        path.join(env('PROGRAMFILES'), 'BraveSoftware/Brave-Browser/Application/brave.exe'),
+      ]
+    : process.platform === 'darwin'
+      ? ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge']
+      : ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/microsoft-edge']
+  return candidates.find((p) => p && existsSync(p)) ?? null
+}
+
+async function ensureBrowser(): Promise<Browser> {
+  if (browser?.connected) return browser
+  const executablePath = findBrowser()
+  if (!executablePath) throw new Error('No Chrome or Edge was found on this PC. Install Google Chrome, or use device_open for the default browser.')
+  const userDataDir = path.join(app.getPath('userData'), 'browser-profile')
+  await mkdir(userDataDir, { recursive: true })
+  browser = await puppeteer.launch({
+    executablePath,
+    userDataDir,
+    headless: process.env.AGIS_BROWSER_HEADLESS === '1',
+    defaultViewport: null,
+    args: [...(process.platform === 'linux' ? ['--no-sandbox'] : []), '--no-first-run', '--no-default-browser-check', '--start-maximized', '--disable-features=Translate'],
+  })
+  browser.on('disconnected', () => {
+    browser = null
+    current = null
+  })
+  return browser
+}
+
+/** Recent console lines per page, for browser_console. */
+const consoleLog = new WeakMap<Page, string[]>()
+function watch(p: Page): Page {
+  if (consoleLog.has(p)) return p
+  const lines: string[] = []
+  consoleLog.set(p, lines)
+  const push = (l: string) => {
+    lines.push(l.slice(0, 600))
+    if (lines.length > 200) lines.shift()
+  }
+  p.on('console', (m) => push(`[${m.type()}] ${m.text()}`))
+  p.on('pageerror', (e) => push(`[error] ${(e as Error).message ?? String(e)}`))
+  p.on('requestfailed', (r) => push(`[network] ${r.failure()?.errorText ?? 'failed'} ${r.url().slice(0, 200)}`))
+  return p
+}
+
+async function page(): Promise<Page> {
+  const b = await ensureBrowser()
+  if (current && !current.isClosed()) return watch(current)
+  const pages = await b.pages()
+  current = pages.at(-1) ?? (await b.newPage())
+  return watch(current)
+}
+
+export async function closeBrowser() {
+  await browser?.close().catch(() => {})
+  browser = null
+  current = null
+}
+
+/* ── Snapshot ────────────────────────────────────────────────────────────── */
+
+/**
+ * Runs in the page. Numbers every visible interactive element with a
+ * data-agis-ref attribute and returns one line per element plus the page's
+ * readable text. Refs are reassigned on every snapshot.
+ */
+const SNAPSHOT = (maxText: number) => {
+  const visible = (el: Element) => {
+    const r = (el as HTMLElement).getBoundingClientRect()
+    if (r.width < 2 || r.height < 2) return false
+    const s = getComputedStyle(el)
+    return s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) > 0.05
+  }
+  const clean = (t: string | null | undefined, n = 80) => (t ?? '').replace(/\s+/g, ' ').trim().slice(0, n)
+  const labelOf = (el: Element): string => {
+    const e = el as HTMLInputElement
+    const id = e.id
+    const forLabel = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent : ''
+    return clean(
+      e.getAttribute('aria-label') ||
+        forLabel ||
+        e.getAttribute('placeholder') ||
+        e.getAttribute('title') ||
+        e.getAttribute('alt') ||
+        (el as HTMLElement).innerText ||
+        e.getAttribute('name') ||
+        e.value,
+    )
+  }
+  document.querySelectorAll('[data-agis-ref]').forEach((el) => el.removeAttribute('data-agis-ref'))
+  const sel =
+    'a[href], button, input:not([type=hidden]), textarea, select, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=radio], [role=option], [role=switch], [role=combobox], [contenteditable=""], [contenteditable=true], [onclick], [tabindex]:not([tabindex="-1"])'
+  const lines: string[] = []
+  let n = 0
+  for (const el of Array.from(document.querySelectorAll(sel))) {
+    if (n >= 300) break
+    if (!visible(el)) continue
+    n += 1
+    el.setAttribute('data-agis-ref', String(n))
+    const tag = el.tagName.toLowerCase()
+    const role = el.getAttribute('role')
+    const type = (el as HTMLInputElement).type
+    const kind = role || (tag === 'input' ? `input:${type}` : tag)
+    const extra: string[] = []
+    if (tag === 'a') extra.push(`→ ${clean((el as HTMLAnchorElement).getAttribute('href'), 60)}`)
+    if ((tag === 'input' || tag === 'textarea') && type !== 'password' && (el as HTMLInputElement).value) extra.push(`= "${clean((el as HTMLInputElement).value, 40)}"`)
+    if (tag === 'select') extra.push(`= "${clean((el as HTMLSelectElement).selectedOptions[0]?.text, 40)}" options: ${Array.from((el as HTMLSelectElement).options).slice(0, 12).map((o) => clean(o.text, 24)).join(' | ')}`)
+    if ((el as HTMLInputElement).checked) extra.push('(checked)')
+    if ((el as HTMLButtonElement).disabled) extra.push('(disabled)')
+    lines.push(`[${n}] ${kind} "${labelOf(el)}" ${extra.join(' ')}`.trim())
+  }
+  const text = clean(document.body?.innerText ?? '', maxText)
+  return { title: document.title, url: location.href, elements: lines.join('\n'), text, more: (document.body?.innerText?.length ?? 0) > maxText }
+}
+
+async function snapshot(p: Page, full = false): Promise<string> {
+  await p.waitForNetworkIdle({ idleTime: 400, timeout: 6_000 }).catch(() => {})
+  const s = await p.evaluate(SNAPSHOT, full ? 40_000 : 8_000)
+  return (
+    `Page: ${s.title}\nURL: ${s.url}\n\nINTERACTIVE ELEMENTS (use the [number] as ref):\n${s.elements || '(none visible)'}\n\n` +
+    `PAGE TEXT:\n${s.text}${s.more ? '\n…(more text: scroll, or browser_snapshot with full_text)' : ''}`
+  )
+}
+
+async function byRef(p: Page, ref: unknown): Promise<ElementHandle<Element>> {
+  const n = Number(ref)
+  if (!Number.isInteger(n) || n < 1) throw new Error('ref must be an element number from the latest snapshot')
+  const el = await p.$(`[data-agis-ref="${n}"]`)
+  if (!el) throw new Error(`no element [${n}] on the page now. Take a new browser_snapshot; refs change when the page changes.`)
+  await el.scrollIntoView().catch(() => {})
+  return el
+}
+
+/** Fields the agent must never fill: passwords, card numbers, security codes, one-time codes. */
+async function isSecret(el: ElementHandle<Element>): Promise<boolean> {
+  return el.evaluate((e) => {
+    const i = e as HTMLInputElement
+    const ac = (i.getAttribute('autocomplete') ?? '').toLowerCase()
+    const hint = `${i.name} ${i.id} ${i.getAttribute('aria-label') ?? ''} ${i.placeholder ?? ''}`.toLowerCase()
+    return (
+      i.type === 'password' ||
+      /^cc-|one-time-code|current-password|new-password/.test(ac) ||
+      /card ?number|cvv|cvc|security code|otp|one.time/.test(hint)
+    )
+  })
+}
+
+const settle = (p: Page) => Promise.race([p.waitForNavigation({ timeout: 8_000 }).catch(() => {}), new Promise((r) => setTimeout(r, 1_200))])
+
+/* ── Calls ───────────────────────────────────────────────────────────────── */
+
+export async function runBrowserCall(name: string, args: Record<string, unknown>): Promise<Reply> {
+  switch (name) {
+    case 'browser_open': {
+      const url = String(args.url ?? '').trim()
+      if (!/^https?:\/\//i.test(url)) return { ok: false, output: 'url must start with http:// or https://' }
+      const b = await ensureBrowser()
+      const p = args.new_tab ? watch(await b.newPage()) : await page()
+      current = p
+      await p.bringToFront()
+      const res = await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 60_000 })
+      const status = res?.status()
+      return { ok: true, output: `${status && status >= 400 ? `HTTP ${status}\n` : ''}${await snapshot(p)}` }
+    }
+    case 'browser_snapshot':
+      return { ok: true, output: await snapshot(await page(), args.full_text === true) }
+    case 'browser_click': {
+      const p = await page()
+      const button = args.button === 'right' ? 'right' : 'left'
+      const count = args.double === true ? 2 : 1
+      if (args.ref === undefined && Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y))) {
+        await p.mouse.click(Number(args.x), Number(args.y), { button, count })
+      } else {
+        const el = await byRef(p, args.ref)
+        await el.click({ button, count })
+      }
+      await settle(p)
+      current = (await ensureBrowser().then((b) => b.pages())).at(-1) ?? p
+      return { ok: true, output: `Clicked ${args.ref !== undefined ? `[${args.ref}]` : `at (${args.x}, ${args.y})`}.\n\n${await snapshot(current)}` }
+    }
+    case 'browser_type': {
+      const p = await page()
+      if (args.ref === undefined) {
+        const secret = await p.evaluate(() => {
+          const i = document.activeElement as HTMLInputElement | null
+          return !!i && (i.type === 'password' || /^cc-|one-time-code|password/.test((i.getAttribute('autocomplete') ?? '').toLowerCase()))
+        })
+        if (secret) return { ok: false, output: 'Refused: the focused field is a password, card or one-time-code field. Ask the user to type it.' }
+        await p.keyboard.type(String(args.text ?? ''), { delay: 12 })
+      } else {
+        const el = await byRef(p, args.ref)
+        if (await isSecret(el)) return { ok: false, output: 'Refused: that is a password, card or one-time-code field. Ask the user to type it in the AGI-S browser window themselves, then continue.' }
+        await el.click({ count: 3 })
+        await p.keyboard.press('Backspace')
+        await el.type(String(args.text ?? ''), { delay: 12 })
+      }
+      if (args.submit === true) {
+        await p.keyboard.press('Enter')
+        await settle(p)
+      }
+      return { ok: true, output: `Typed into ${args.ref !== undefined ? `[${args.ref}]` : 'the focused field'}.\n\n${await snapshot(p)}` }
+    }
+    case 'browser_select': {
+      const p = await page()
+      const el = await byRef(p, args.ref)
+      const want = String(args.option ?? '')
+      const value = await el.evaluate((e, w) => {
+        const s = e as HTMLSelectElement
+        const o = Array.from(s.options).find((x) => x.value === w || x.text.trim().toLowerCase() === w.toLowerCase())
+        return o?.value ?? null
+      }, want)
+      if (value === null) return { ok: false, output: `No option "${want}" in [${args.ref}].` }
+      await p.select(`[data-agis-ref="${Number(args.ref)}"]`, value)
+      return { ok: true, output: `Selected "${want}".\n\n${await snapshot(p)}` }
+    }
+    case 'browser_press': {
+      const p = await page()
+      const keys = String(args.keys ?? '').split('+').map((k) => k.trim()).filter(Boolean) as KeyInput[]
+      if (!keys.length) return { ok: false, output: 'keys is required' }
+      for (const k of keys.slice(0, -1)) await p.keyboard.down(k)
+      await p.keyboard.press(keys.at(-1)!)
+      for (const k of keys.slice(0, -1).reverse()) await p.keyboard.up(k)
+      await settle(p)
+      return { ok: true, output: `Pressed ${keys.join('+')}.\n\n${await snapshot(p)}` }
+    }
+    case 'browser_scroll': {
+      const p = await page()
+      const d = String(args.direction ?? 'down')
+      await p.evaluate((dir) => {
+        if (dir === 'top') window.scrollTo(0, 0)
+        else if (dir === 'bottom') window.scrollTo(0, document.body.scrollHeight)
+        else window.scrollBy(0, (dir === 'up' ? -1 : 1) * window.innerHeight * 0.85)
+      }, d)
+      await new Promise((r) => setTimeout(r, 500))
+      return { ok: true, output: await snapshot(p) }
+    }
+    case 'browser_back': {
+      const p = await page()
+      await p.goBack({ waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {})
+      return { ok: true, output: await snapshot(p) }
+    }
+    case 'browser_tabs': {
+      const b = await ensureBrowser()
+      const pages = await b.pages()
+      const action = String(args.action ?? 'list')
+      const i = Number(args.index)
+      if (action !== 'list') {
+        const target = pages[i - 1]
+        if (!target) return { ok: false, output: `No tab ${args.index}.` }
+        if (action === 'close') await target.close()
+        else {
+          current = target
+          await target.bringToFront()
+        }
+      }
+      const now = await b.pages()
+      const list = await Promise.all(now.map(async (t, k) => `${k + 1}. ${t === current ? '(current) ' : ''}${await t.title().catch(() => '')} — ${t.url()}`))
+      return { ok: true, output: list.join('\n') || 'No tabs.' }
+    }
+    case 'browser_wait': {
+      const p = await page()
+      const text = String(args.text ?? '').trim()
+      if (text) {
+        const found = await p
+          .waitForFunction((t) => document.body?.innerText.includes(t), { timeout: 60_000 }, text)
+          .then(() => true)
+          .catch(() => false)
+        return { ok: found, output: found ? `"${text}" appeared.\n\n${await snapshot(p)}` : `"${text}" did not appear within 60 seconds.` }
+      }
+      const secs = Math.min(Math.max(Number(args.seconds ?? 3), 1), 60)
+      await new Promise((r) => setTimeout(r, secs * 1000))
+      return { ok: true, output: await snapshot(p) }
+    }
+    case 'browser_screenshot': {
+      const p = await page()
+      const image = (await p.screenshot({ type: 'png', encoding: 'base64' })) as string
+      return { ok: true, output: `Screenshot of ${p.url()}`, image }
+    }
+    case 'browser_download': {
+      const p = await page()
+      let url = String(args.url ?? '').trim()
+      if (!url && args.ref !== undefined) url = await (await byRef(p, args.ref)).evaluate((e) => (e as HTMLAnchorElement).href ?? '')
+      if (!/^https?:\/\//i.test(url)) return { ok: false, output: 'Give a file URL or the ref of a link.' }
+      const folder = typeof args.folder === 'string' && args.folder.trim() ? args.folder : app.getPath('downloads')
+      await mkdir(folder, { recursive: true })
+      const before = Date.now()
+      const cdp = await p.createCDPSession()
+      await cdp.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: folder, eventsEnabled: true })
+      const done = new Promise<{ guid: string; name: string }>((resolve, reject) => {
+        let name = ''
+        cdp.on('Browser.downloadWillBegin', (e: { guid: string; suggestedFilename: string }) => (name = e.suggestedFilename))
+        cdp.on('Browser.downloadProgress', (e: { guid: string; state: string }) => {
+          if (e.state === 'completed') resolve({ guid: e.guid, name })
+          if (e.state === 'canceled') reject(new Error('download was cancelled'))
+        })
+      })
+      await p.evaluate((u) => {
+        const a = document.createElement('a')
+        a.href = u
+        a.download = ''
+        document.body.appendChild(a)
+        a.click()
+        a.remove()
+      }, url)
+      const timeout = new Promise<never>((_, rej) => setTimeout(() => rej(new Error('download did not finish within 14 minutes')), 14 * 60_000))
+      const { guid, name } = await Promise.race([done, timeout])
+      // allowAndName saves under the download's GUID; give it its real name.
+      const from = path.join(folder, guid)
+      const to = path.join(folder, name || path.basename(new URL(url).pathname) || guid)
+      if (existsSync(from)) await rename(from, to).catch(() => {})
+      const st = await stat(to).catch(() => null)
+      await cdp.detach().catch(() => {})
+      return { ok: true, output: `Downloaded ${to}${st ? ` (${(st.size / 1048576).toFixed(1)} MB, ${Math.round((Date.now() - before) / 1000)}s)` : ''}` }
+    }
+    case 'browser_hover': {
+      const p = await page()
+      await (await byRef(p, args.ref)).hover()
+      await new Promise((r) => setTimeout(r, 500))
+      return { ok: true, output: `Hovering over [${args.ref}].\n\n${await snapshot(p)}` }
+    }
+    case 'browser_fill': {
+      const p = await page()
+      const fields = (Array.isArray(args.fields) ? args.fields : []).slice(0, 40) as Array<{ ref?: unknown; text?: unknown }>
+      if (!fields.length) return { ok: false, output: 'fields is empty.' }
+      const done: number[] = []
+      for (const f of fields) {
+        const el = await byRef(p, f.ref)
+        if (await isSecret(el)) return { ok: false, output: `Filled ${done.length} field(s), then refused [${f.ref}]: it is a password, card or one-time-code field. Ask the user to type it.` }
+        await el.click({ count: 3 })
+        await p.keyboard.press('Backspace')
+        await el.type(String(f.text ?? ''), { delay: 6 })
+        done.push(Number(f.ref))
+      }
+      if (args.submit === true) {
+        await p.keyboard.press('Enter')
+        await settle(p)
+      }
+      return { ok: true, output: `Filled ${done.map((r) => `[${r}]`).join(', ')}${args.submit ? ' and submitted' : ''}.\n\n${await snapshot(p)}` }
+    }
+    case 'browser_js': {
+      const p = await page()
+      const code = String(args.code ?? '')
+      const body = /\breturn\b|;|\n/.test(code.trim()) ? code : `return (${code})`
+      const result = await p.evaluate(async (src) => {
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval
+        const fn = new Function(`return (async () => { ${src}\n })()`) as () => Promise<unknown>
+        const v = await fn()
+        try {
+          return JSON.stringify(v, null, 1) ?? 'undefined'
+        } catch {
+          return String(v)
+        }
+      }, body)
+      return { ok: true, output: String(result).slice(0, 20_000) }
+    }
+    case 'browser_console': {
+      const p = await page()
+      const lines = consoleLog.get(p) ?? []
+      const shown = args.errors_only === true ? lines.filter((l) => /^\[(error|warn|warning|network)\]/.test(l)) : lines
+      return { ok: true, output: shown.slice(-80).join('\n') || '(no console messages since AGI-S opened this page)' }
+    }
+    case 'browser_upload': {
+      const p = await page()
+      // Upload fields are often hidden behind a styled button, so without a ref use the page's file input.
+      const el = args.ref !== undefined ? await byRef(p, args.ref) : await p.$('input[type=file]')
+      if (!el) return { ok: false, output: 'This page has no file-upload field. Click its upload button first, then try again.' }
+      const isFile = await el.evaluate((e) => (e as HTMLInputElement).type === 'file')
+      if (!isFile) return { ok: false, output: `[${args.ref}] is not a file-upload field. Omit ref to use the page's file input.` }
+      await (el as ElementHandle<HTMLInputElement>).uploadFile(String(args.path))
+      await new Promise((r) => setTimeout(r, 800))
+      return { ok: true, output: `Attached ${path.basename(String(args.path))}${args.ref !== undefined ? ` to [${args.ref}]` : ''}.\n\n${await snapshot(p)}` }
+    }
+    default:
+      return { ok: false, output: `Unknown browser call ${name}.` }
+  }
+}
