@@ -1,0 +1,94 @@
+# Builds the AGI-S Windows installer and publishes it as the latest release.
+#
+# Runs on every push to main (PUBLISH-DESKTOP.bat pushes here) and on demand.
+# Each run gets a higher version (0.1.<run number>) so installed apps see it
+# and update themselves; electron-builder uploads the installer together with
+# latest.yml, which is what the in-app updater reads. The website's Download
+# button reads the same latest release.
+
+name: Build Windows app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Version
+        shell: bash
+        run: npm version "0.1.${GITHUB_RUN_NUMBER}" --no-git-tag-version --allow-same-version
+
+      - name: Install
+        run: npm install --no-audit --no-fund
+
+      - name: Build
+        run: npm run build
+
+      # electron-builder packages only. Its own GitHub publisher raced itself and
+      # GitHub refused the duplicate release ("Published releases must have a
+      # valid tag"), so publishing is done with GitHub's own CLI instead.
+      - name: Package
+        # Code signing switches on by itself once the certificate is added as
+        # repository secrets (see SIGNING.md). Without them the build is unsigned.
+        env:
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          if [ -z "${CSC_LINK}" ]; then unset CSC_LINK CSC_KEY_PASSWORD; export CSC_IDENTITY_AUTO_DISCOVERY=false; fi
+          npx electron-builder --win nsis --x64 --publish never
+
+      # Microsoft Store package (MSIX). The Store signs it for free, so Store
+      # installs show no SmartScreen warning. Switches on once the Store identity
+      # is saved as repository variables (see SIGNING.md).
+      - name: Package for the Microsoft Store
+        if: ${{ vars.STORE_IDENTITY_NAME != '' && vars.STORE_PUBLISHER != '' }}
+        shell: bash
+        env:
+          STORE_IDENTITY_NAME: ${{ vars.STORE_IDENTITY_NAME }}
+          STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER }}
+          STORE_PUBLISHER_NAME: ${{ vars.STORE_PUBLISHER_NAME || 'AGI-S' }}
+        run: |
+          export CSC_IDENTITY_AUTO_DISCOVERY=false
+          npx electron-builder --win appx --x64 --publish never \
+            -c.appx.identityName="$STORE_IDENTITY_NAME" \
+            -c.appx.publisher="$STORE_PUBLISHER" \
+            -c.appx.publisherDisplayName="$STORE_PUBLISHER_NAME" \
+            -c.appx.displayName="AGI-S" \
+            -c.appx.applicationId="AGIS" \
+            -c.appx.artifactName="AGI-S-Store.appx"
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          ls -la release
+          # latest.yml is what installed apps read to find updates; never publish without it.
+          test -f release/latest.yml
+          gh release create "v${VERSION}" \
+            release/AGI-S-Setup.exe \
+            release/AGI-S-Setup.exe.blockmap \
+            release/latest.yml \
+            $(test -f release/AGI-S-Store.appx && echo release/AGI-S-Store.appx) \
+            --target "${GITHUB_SHA}" \
+            --title "AGI-S ${VERSION}" \
+            --notes "Windows installer for AGI-S ${VERSION}. Installed copies update themselves." \
+            --latest
