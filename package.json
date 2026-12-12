@@ -1,0 +1,135 @@
+{
+  "name": "agis-desktop",
+  "productName": "AGI-S",
+  "version": "0.1.1",
+  "description": "AGI-S for the desktop: the full app, plus an agent that can work on your computer.",
+  "author": "Bright Minds Studios",
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p .",
+    "start": "npm run build && electron .",
+    "dev": "npm run build && cross-env AGIS_APP_URL=http://localhost:5173 electron .",
+    "dist": "npm run build && electron-builder --win --x64",
+    "dist:mac": "npm run build && electron-builder --mac",
+    "dist:linux": "npm run build && electron-builder --linux"
+  },
+  "dependencies": {
+    "@nut-tree-fork/nut-js": "^4.2.6",
+    "electron-updater": "^6.8.11",
+    "puppeteer-core": "^24.43.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.9",
+    "cross-env": "^7.0.3",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "typescript": "^5.8.2"
+  },
+  "build": {
+    "appId": "com.brightminds.agis",
+    "productName": "AGI-S",
+    "directories": {
+      "output": "release",
+      "buildResources": "store"
+    },
+    "files": [
+      "dist/**",
+      "assets/**",
+      "package.json"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "assets/icon.png",
+      "artifactName": "AGI-S-Setup.exe",
+      "files": [
+        "!node_modules/@nut-tree-fork/libnut-darwin/**",
+        "!node_modules/@nut-tree-fork/libnut-linux/**"
+      ]
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "AGI-S",
+      "artifactName": "AGI-S-Setup.exe"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.png",
+      "category": "public.app-category.productivity",
+      "artifactName": "AGI-S-${arch}.${ext}",
+      "files": [
+        "!node_modules/@nut-tree-fork/libnut-win32/**",
+        "!node_modules/@nut-tree-fork/libnut-linux/**"
+      ],
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "extendInfo": {
+        "NSAppleEventsUsageDescription": "AGI-S controls other apps only when you ask it to do a task on your computer.",
+        "NSMicrophoneUsageDescription": "AGI-S listens only when you use voice."
+      }
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.png",
+      "category": "Utility",
+      "artifactName": "AGI-S-${arch}.AppImage",
+      "files": [
+        "!node_modules/@nut-tree-fork/libnut-win32/**",
+        "!node_modules/@nut-tree-fork/libnut-darwin/**"
+      ]
+    },
+    "electronLanguages": [
+      "en-US"
+    ],
+    "compression": "maximum",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "smitxdhruv-AI",
+        "repo": "agi-s-desktop",
+        "releaseType": "release"
+      }
+    ],
+    "dmg": {
+      "artifactName": "AGI-S-${arch}.dmg"
+    },
+    "appx": {
+      "identityName": "AGI-S.AGI-S",
+      "publisher": "CN=8E9B884F-EE40-432D-86BD-D478B48AD2BB",
+      "publisherDisplayName": "AGI-S",
+      "displayName": "AGI-S",
+      "applicationId": "AGIS",
+      "backgroundColor": "#0A0A0B",
+      "languages": [
+        "en-US"
+      ],
+      "artifactName": "AGI-S-Store.appx"
+    }
+  }
+}
