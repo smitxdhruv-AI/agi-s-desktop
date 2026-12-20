@@ -1,0 +1,81 @@
+# Builds the AGI-S Mac app and adds it to the release that release.yml just made.
+#
+# Separate on purpose: GitHub's Mac machines are often fully booked ("job was
+# not acquired by Runner"), and when the Mac build lived in release.yml that
+# turned every such day's release red even though Windows and Linux shipped.
+# Now the release always goes out, and the Mac files join it when a machine is
+# free. The build itself is unchanged. Run it by hand from the Actions tab to
+# retry a release whose Mac build did not get a machine.
+
+name: Build Mac app
+
+on:
+  workflow_run:
+    workflows: [Build desktop apps]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release number to add the Mac app to (the N in v0.1.N). Empty for the latest.
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mac
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Which release
+        id: rel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT: ${{ github.event.inputs.version }}
+          RUN: ${{ github.event.workflow_run.run_number }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ -n "${RUN}" ]; then N="${RUN}"; REF="${SHA}"
+          elif [ -n "${INPUT}" ]; then N="${INPUT}"; REF=""
+          else N="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName -q .tagName | sed 's/^v0\.1\.//')"; REF=""; fi
+          echo "n=${N}" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.rel.outputs.ref || format('v0.1.{0}', steps.rel.outputs.n) }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Version
+        run: npm version "0.1.${{ steps.rel.outputs.n }}" --no-git-tag-version --allow-same-version
+      - name: Install
+        run: npm install --no-audit --no-fund
+      - name: Build
+        run: npm run build
+      - name: Package
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "${CSC_LINK}" ]; then
+            unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+            # Ad-hoc signature: Apple Silicon refuses to run an app with none at all.
+            npx electron-builder --mac --publish never -c.mac.identity=-
+          else
+            npx electron-builder --mac --publish never -c.mac.hardenedRuntime=true -c.mac.notarize=true
+          fi
+      - name: Add to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          gh release upload "v0.1.${{ steps.rel.outputs.n }}" release/*.dmg release/*.zip release/*.blockmap release/latest-mac.yml --clobber --repo "${GITHUB_REPOSITORY}"
